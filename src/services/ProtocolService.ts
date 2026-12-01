@@ -6,6 +6,7 @@ import {
     VALIDATION_TABLE_COLLECTION,
 } from "@ondc/build-tools";
 import type { IngestResult } from "@ondc/build-tools";
+import { randomUUID } from "crypto";
 import { gunzipSync } from "zlib";
 import yaml from "yaml";
 import { z } from "zod";
@@ -109,54 +110,137 @@ const VALID_INCLUDES = [
     "validationTable",
 ] as const;
 
-export class ProtocolService {
-    async ingestSpec(gzipBuffer: Buffer): Promise<IngestResult> {
-        const decompressed = gunzipSync(gzipBuffer);
-        const parsed = yaml.parse(decompressed.toString("utf-8"));
+export class ProtocolLifecycleError extends Error {
+    constructor(readonly status: number, message: string) {
+        super(message);
+    }
+}
 
+interface SpecScope {
+    domain: string;
+    version: string;
+}
+
+interface SpecLifecycle extends SpecScope {
+    _id: string;
+    sourceBranch?: string;
+    lock?: string;
+    lockUntil?: Date;
+}
+
+const lifecycleCollection = () => getDb().collection<SpecLifecycle>("spec_lifecycle");
+
+async function withSpecLock<T>(
+    scope: SpecScope,
+    run: (entry: SpecLifecycle) => Promise<T>,
+): Promise<T> {
+    const lifecycle = lifecycleCollection();
+    const _id = JSON.stringify([scope.domain, scope.version]);
+    const lock = randomUUID();
+    let entry;
+    try {
+        entry = await lifecycle.findOneAndUpdate(
+            { _id, $or: [{ lockUntil: { $exists: false } }, { lockUntil: { $lte: new Date() } }] },
+            {
+                $setOnInsert: scope,
+                $set: { lock, lockUntil: new Date(Date.now() + 15 * 60_000) },
+            },
+            { upsert: true, returnDocument: "after" },
+        );
+    } catch (error) {
+        if (typeof error === "object" && error && "code" in error && error.code === 11000) {
+            throw new ProtocolLifecycleError(503, "Specification write in progress; retry");
+        }
+        throw error;
+    }
+
+    if (!entry) throw new Error("Failed to acquire specification lock");
+    try {
+        return await run(entry);
+    } finally {
+        await lifecycle.updateOne({ _id, lock }, { $unset: { lock: "", lockUntil: "" } });
+    }
+}
+
+export class ProtocolService {
+    async ingestSpec(
+        gzipBuffer: Buffer,
+        tableBuffer?: Buffer,
+        sourceBranch?: string,
+    ): Promise<IngestResult> {
+        const parsed = yaml.parse(gunzipSync(gzipBuffer).toString("utf-8"));
         const result = BuildConfig.safeParse(parsed);
         if (!result.success) {
             throw new Error(z.prettifyError(result.error));
         }
 
-        const db = getDb();
-        const ingestResult = await ingestBuild(db, result.data);
+        const table = tableBuffer && yaml.parse(gunzipSync(tableBuffer).toString("utf-8"));
+        const { domain, version } = result.data.info;
+        const scope = { domain, version };
+        return withSpecLock(scope, async (entry) => {
+            if (entry.sourceBranch && entry.sourceBranch !== sourceBranch) {
+                throw new ProtocolLifecycleError(409, "Specification belongs to another source branch");
+            }
+            if (sourceBranch && !entry.sourceBranch) {
+                await lifecycleCollection().updateOne(
+                    { _id: entry._id, lock: entry.lock },
+                    { $set: { sourceBranch } },
+                );
+            }
 
-        // `x-status` carries per-usecase lifecycle status. It is an unknown key to
-        // BuildConfig (stripped by zod) and does not affect the build hash, so a
-        // status-only change would be "skipped" by ingestBuild. Read it from the
-        // raw parsed doc and persist it onto build_meta unconditionally.
-        const usecaseStatus = extractUsecaseStatus(parsed);
-        await db
-            .collection(COLLECTIONS.META)
-            .updateOne(
-                {
-                    domain: ingestResult.domain,
-                    version: ingestResult.version,
-                },
-                { $set: { usecaseStatus } },
+            const db = getDb();
+            let ingestResult;
+            try {
+                ingestResult = await ingestBuild(db, result.data);
+            } catch (error) {
+                // Build tools stores the hash before writing the remaining collections.
+                // Clear it so a retry repairs an interrupted ingest.
+                await db.collection(COLLECTIONS.META).updateOne(scope, { $unset: { buildHash: "" } });
+                throw error;
+            }
+            // x-status is stripped by BuildConfig and omitted from the build hash.
+            await db.collection(COLLECTIONS.META).updateOne(
+                scope,
+                { $set: { usecaseStatus: extractUsecaseStatus(parsed) } },
             );
-
-        return ingestResult;
+            if (tableBuffer) {
+                await ingestValidationTable(db, { ...scope, table });
+            }
+            return ingestResult;
+        });
     }
 
-    async ingestValidationTable(
-        domain: string,
-        version: string,
-        gzipBuffer: Buffer,
-    ): Promise<void> {
-        try {
-            const decompressed = gunzipSync(gzipBuffer);
-            const parsed = yaml.parse(decompressed.toString("utf-8"));
-            const db = getDb();
-            await ingestValidationTable(db, {
-                domain,
-                version,
-                table: parsed,
+    async deleteBranchSpecs(sourceBranch: string) {
+        const lifecycle = lifecycleCollection();
+        const entries = await lifecycle.find({ sourceBranch }).toArray();
+        const deleted: SpecScope[] = [];
+
+        for (const { domain, version } of entries) {
+            const scope = { domain, version };
+            await withSpecLock(scope, async (entry) => {
+                if (entry.sourceBranch !== sourceBranch) return;
+
+                const db = getDb();
+                const collections = [
+                    COLLECTIONS.FLOWS,
+                    COLLECTIONS.ATTRIBUTES,
+                    COLLECTIONS.DOCS,
+                    COLLECTIONS.VALIDATIONS,
+                    VALIDATION_TABLE_COLLECTION,
+                ];
+                for (const name of collections) {
+                    await db.collection(name).deleteMany(scope);
+                }
+                await db.collection(COLLECTIONS.CHANGELOG).deleteMany({
+                    domain,
+                    $or: [{ fromVersion: version }, { toVersion: version }],
+                });
+                await db.collection(COLLECTIONS.META).deleteMany(scope);
+                await lifecycle.deleteOne({ _id: entry._id, lock: entry.lock });
+                deleted.push(scope);
             });
-        } catch (error) {
-            throw new Error(`Error ingesting validation table: ${error}`);
         }
+        return deleted;
     }
 
     /** Display information for flows across every build, for the NP Portal API. */

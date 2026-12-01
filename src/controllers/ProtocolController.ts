@@ -1,9 +1,13 @@
 import { Request, Response } from "express";
 import logger from "@ondc/automation-logger";
-import { ProtocolService } from "../services/ProtocolService";
+import { ProtocolLifecycleError, ProtocolService } from "../services/ProtocolService";
 import { asList } from "../utils/portalSessions";
 
 const protocolService = new ProtocolService();
+
+function isSourceBranch(value: unknown): value is string {
+    return typeof value === "string" && /^(draft|release)-[^\s\x00-\x1f\x7f]+$/.test(value);
+}
 
 export const ingestSpec = async (req: Request, res: Response) => {
     try {
@@ -14,14 +18,14 @@ export const ingestSpec = async (req: Request, res: Response) => {
             return;
         }
 
-        const result = await protocolService.ingestSpec(specFile.buffer);
-        const domain = result.domain;
-        const version = result.version;
+        const { sourceBranch } = req.query;
+        if (sourceBranch !== undefined && !isSourceBranch(sourceBranch)) {
+            res.status(400).json({ message: "Invalid sourceBranch" });
+            return;
+        }
 
         const tableFile = files?.["validationTable"]?.[0];
-        if (tableFile) {
-            await protocolService.ingestValidationTable(domain, version, tableFile.buffer);
-        }
+        const result = await protocolService.ingestSpec(specFile.buffer, tableFile?.buffer, sourceBranch);
 
         if (result.skipped) {
             res.status(200).json({
@@ -38,6 +42,11 @@ export const ingestSpec = async (req: Request, res: Response) => {
             });
         }
     } catch (error: any) {
+        if (error instanceof ProtocolLifecycleError) {
+            res.status(error.status).json({ message: error.message });
+            return;
+        }
+
         const message = error instanceof Error ? error.message : String(error);
 
         if (error?.zodIssues) {
@@ -57,6 +66,25 @@ export const ingestSpec = async (req: Request, res: Response) => {
             message: "Error ingesting build",
             error: message,
         });
+    }
+};
+
+export const deleteBranchSpecs = async (req: Request, res: Response) => {
+    const { sourceBranch } = req.query;
+    if (!isSourceBranch(sourceBranch)) {
+        res.status(400).json({ message: "Invalid sourceBranch" });
+        return;
+    }
+
+    try {
+        res.json({ deleted: await protocolService.deleteBranchSpecs(sourceBranch) });
+    } catch (error) {
+        if (error instanceof ProtocolLifecycleError) {
+            res.status(error.status).json({ message: error.message });
+            return;
+        }
+        logger.error("Error deleting branch specs", { sourceBranch, error });
+        res.status(500).json({ message: "Error deleting branch specs" });
     }
 };
 
