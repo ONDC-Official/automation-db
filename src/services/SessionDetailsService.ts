@@ -9,7 +9,14 @@ import {
 import { PayloadRepository } from "../repositories/PayloadRepository";
 import { ParsedSessionQuery } from "../utils/sessionFilters";
 import { ParsedNpQuery } from "../utils/npFilters";
-import { SessionDetails } from "../entity/SessionDetails";
+import {
+  PortalSessionQuery,
+  toPortalSession,
+  toPortalSessionDetail,
+} from "../utils/portalSessions";
+import { flowSummary, toFlowRunSteps } from "../utils/flowSummary";
+import { ProtocolService } from "./ProtocolService";
+import { ISettingsChange, SessionDetails } from "../entity/SessionDetails";
 import { Payload } from "../entity/Payload";
 import { PayloadDetailsDTO } from "../entity/PayloadDetailsDTO";
 import logger from "@ondc/automation-logger";
@@ -26,6 +33,63 @@ export class SessionDetailsService {
   constructor(sessionRepo: SessionDetailsRepository, payloadRepo: PayloadRepository) {
     this.sessionRepo = sessionRepo;
     this.payloadRepo = payloadRepo;
+  }
+
+  async listPortalSessions(orgId: string, query: PortalSessionQuery) {
+    const { sessions, hasMore } = await this.sessionRepo.findPortalSessions(orgId, query);
+    return { sessions: sessions.map((row) => toPortalSession(row)), hasMore };
+  }
+
+  /** The session of that organisation, or null if it has no such session. */
+  async getPortalSession(orgId: string, sessionId: string) {
+    const row = await this.sessionRepo.findPortalSession(orgId, sessionId);
+    if (!row) return null;
+
+    // Flow steps come from the build; results come from the session row only.
+    const build = await new ProtocolService().listBuildFlows(
+      String(row.domain),
+      String(row.version),
+      String(row.usecaseId),
+    );
+    const runs = new Map((row.flowRuns ?? []).map((run) => [run.flowId, run]));
+    return toPortalSessionDetail(
+      row,
+      build.map((flow) => flowSummary(flow, runs.get(flow.flowId))),
+    );
+  }
+
+  /**
+   * Updates a session from one saved message: last activity, flows, and the
+   * flow's latest run from the recorder's step list. Uses only the message, so it
+   * reads nothing.
+   */
+  async recordMessageActivity(
+    sessionId: string | null | undefined,
+    message: { flowId?: string | null; transactionId?: string | null; createdAt?: Date },
+    apiList?: unknown,
+  ): Promise<void> {
+    if (!sessionId || !message.createdAt) return;
+    await this.sessionRepo.saveMessageActivity(sessionId, {
+      at: message.createdAt,
+      flowId: message.flowId,
+      transactionId: message.transactionId,
+      steps: toFlowRunSteps(apiList),
+    });
+  }
+
+  /** Whether the session exists. A change with no entries is not recorded. */
+  async saveSessionSettings(
+    sessionId: string,
+    settings: Record<string, boolean>,
+    changedBy: string | undefined,
+    changes: ISettingsChange["changes"],
+  ): Promise<boolean> {
+    const change =
+      changedBy && changes.length
+        ? { changedAt: new Date(), changedBy, changes }
+        : undefined;
+    const { matchedCount } = await this.sessionRepo.saveSettings(sessionId, settings, change);
+    return matchedCount > 0;
   }
 
   async getAllSessions(): Promise<InstanceType<typeof SessionDetails>[]> {
@@ -130,6 +194,10 @@ export class SessionDetailsService {
       logger.error(`Error retrieving sessions for userId: ${userId}`, error);
       throw new Error("Error retrieving sessions by user");
     }
+  }
+
+  async getSessionScope(sessionId: string) {
+    return this.sessionRepo.findSessionScope(sessionId);
   }
 
   async checkSessionById(sessionId: string): Promise<boolean> {
@@ -300,12 +368,14 @@ export class SessionDetailsService {
     sessionId: string,
     data: {
       userId?: string;
+      orgId?: string;
       npType: string;
       npId?: string;
       domain?: string;
       version?: string;
       usecaseId?: string;
       flowMap?:string;
+      settings?: Record<string, boolean>;
     }
   ) {
     try {

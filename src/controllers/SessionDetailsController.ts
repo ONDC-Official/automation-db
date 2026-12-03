@@ -14,6 +14,7 @@ import {
   parseSessionQuery,
 } from "../utils/sessionFilters";
 import { parseNpQuery } from "../utils/npFilters";
+import { parsePortalSessionQuery } from "../utils/portalSessions";
 import {
   PARTICIPANT_CSV_HEADERS,
   participantCsvValues,
@@ -296,6 +297,82 @@ export const checkSessionById = async (req: Request, res: Response) => {
 };
 
 /**
+ * What a session covers, for the NP Portal API: its organisation and build.
+ */
+export const getSessionScope = async (req: Request, res: Response) => {
+  const { sessionId } = req.params;
+  try {
+    const scope = await sessionDetailsService.getSessionScope(sessionId);
+    if (!scope) {
+      res.status(404).send("Session not found");
+      return;
+    }
+    res.json(scope);
+  } catch (error) {
+    logger.error(`Error fetching scope of session ID: ${sessionId}`, error);
+    res.status(500).send("Error fetching session scope");
+  }
+};
+
+/** One organisation's sessions, for the NP Portal API */
+export const getPortalSessions = async (req: Request, res: Response) => {
+  const { orgId } = req.params;
+  try {
+    res.json(
+      await sessionDetailsService.listPortalSessions(
+        orgId,
+        parsePortalSessionQuery(req.query)
+      )
+    );
+  } catch (error) {
+    logger.error(`Error listing sessions of organisation: ${orgId}`, error);
+    res.status(500).send("Error listing sessions");
+  }
+};
+
+/** One session of an organisation, for the NP Portal API */
+export const getPortalSession = async (req: Request, res: Response) => {
+  const { orgId, sessionId } = req.params;
+  try {
+    const session = await sessionDetailsService.getPortalSession(orgId, sessionId);
+    if (!session) {
+      res.status(404).send("Session not found");
+      return;
+    }
+    res.json(session);
+  } catch (error) {
+    logger.error(`Error fetching session ID: ${sessionId}`, error);
+    res.status(500).send("Error fetching session");
+  }
+};
+
+/** Saves a session's settings and what changed, for the NP Portal API */
+export const saveSessionSettings = async (req: Request, res: Response) => {
+  const { sessionId } = req.params;
+  const { settings, changedBy, changes } = req.body;
+  if (!settings || typeof settings !== "object") {
+    res.status(400).send("settings is required");
+    return;
+  }
+  try {
+    const saved = await sessionDetailsService.saveSessionSettings(
+      sessionId,
+      settings,
+      changedBy,
+      Array.isArray(changes) ? changes : []
+    );
+    if (!saved) {
+      res.status(404).send("Session not found");
+      return;
+    }
+    res.status(204).send();
+  } catch (error) {
+    logger.error(`Error saving settings of session ID: ${sessionId}`, error);
+    res.status(500).send("Error saving settings");
+  }
+};
+
+/**
  * Create a new session
  */
 export const createSession = async (req: Request, res: Response) => {
@@ -356,7 +433,8 @@ export const deleteSession = async (req: Request, res: Response) => {
  */
 export const createPayloadForSession = async (req: Request, res: Response) => {
   try {
-    const { sessionDetails, ...rest } = req.body;
+    // apiList is the recorder's step list for the session API; it is not part of the saved payload.
+    const { sessionDetails, apiList, ...rest } = req.body;
     const payloadData = {
       ...rest,
       sessionId: sessionDetails?.sessionId || null, // safely extract sessionId
@@ -364,6 +442,12 @@ export const createPayloadForSession = async (req: Request, res: Response) => {
     logger.info("Creating payload for session", { payloadData });
     const newPayload = await payloadRepo.create(payloadData);
     res.status(201).json(newPayload);
+    // After the reply, so a failure here can never affect the saved message.
+    sessionDetailsService
+      .recordMessageActivity(payloadData.sessionId, newPayload, apiList)
+      .catch((error) =>
+        logger.error(`Error updating activity of session ${payloadData.sessionId}`, error)
+      );
   } catch (error: any) {
     logger.error("Error creating payload", error);
     res.status(400).send(error.message || "Error creating payload");
@@ -544,10 +628,10 @@ export const getSubscriberUrlsByUserId = async (req: Request, res: Response) => 
 /**
  * Upsert a session — create if not exists, update fields if it does
  * POST /api/sessions/upsert
- * Body: { sessionId, userId?, npType, npId?, domain?, version?, usecaseId? }
+ * Body: { sessionId, userId?, orgId?, npType, npId?, domain?, version?, usecaseId? }
  */
 export const upsertSession = async (req: Request, res: Response) => {
-  const { sessionId, userId, npType, npId, domain, version, usecaseId,flowMap } = req.body;
+  const { sessionId, userId, orgId, npType, npId, domain, version, usecaseId,flowMap, settings } = req.body;
 
   if (!sessionId || !npType) {
     res.status(400).json({ error: true, message: "sessionId and npType are required" });
@@ -558,12 +642,14 @@ export const upsertSession = async (req: Request, res: Response) => {
     logger.info(`Upserting session: ${sessionId}`);
     const result = await sessionDetailsService.upsertSession(sessionId, {
       userId,
+      orgId,
       npType,
       npId,
       domain,
       version,
       usecaseId,
-      flowMap
+      flowMap,
+      settings
     });
 
     if (userId && sessionId) {
