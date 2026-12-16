@@ -4,6 +4,7 @@ import { PayloadRepository } from "../repositories/PayloadRepository";
 import logger from "@ondc/automation-logger";
 import { SessionDetailsService } from "../services/SessionDetailsService";
 import { SessionDetails } from "../entity/SessionDetails";
+import { SessionType } from "../entity/ActionEnums";
 import { UserService } from "../services/UserService";
 import { UserRepository } from "../repositories/UserRepository";
 import { ReportService } from "../services/ReportService";
@@ -628,13 +629,28 @@ export const getSubscriberUrlsByUserId = async (req: Request, res: Response) => 
 /**
  * Upsert a session — create if not exists, update fields if it does
  * POST /api/sessions/upsert
- * Body: { sessionId, userId?, orgId?, npType, npId?, domain?, version?, usecaseId? }
+ * Body: { sessionId, userId?, orgId?, npType, npId?, domain?, version?, usecaseId?, sessionType?, compliance? }
+ * sessionType applies only when the session is created; compliance replaces the stored value.
  */
 export const upsertSession = async (req: Request, res: Response) => {
-  const { sessionId, userId, orgId, npType, npId, domain, version, usecaseId,flowMap, settings } = req.body;
+  const { sessionId, userId, orgId, npType, npId, domain, version, usecaseId,flowMap, settings, sessionType, compliance } = req.body;
 
   if (!sessionId || !npType) {
     res.status(400).json({ error: true, message: "sessionId and npType are required" });
+    return;
+  }
+  if (sessionType !== undefined && !Object.values(SessionType).includes(sessionType)) {
+    res.status(400).json({
+      error: true,
+      message: `sessionType must be one of ${Object.values(SessionType).join(", ")}`,
+    });
+    return;
+  }
+  if (
+    compliance !== undefined &&
+    (compliance === null || typeof compliance !== "object" || Array.isArray(compliance))
+  ) {
+    res.status(400).json({ error: true, message: "compliance must be an object" });
     return;
   }
 
@@ -649,7 +665,9 @@ export const upsertSession = async (req: Request, res: Response) => {
       version,
       usecaseId,
       flowMap,
-      settings
+      settings,
+      sessionType,
+      compliance
     });
 
     if (userId && sessionId) {

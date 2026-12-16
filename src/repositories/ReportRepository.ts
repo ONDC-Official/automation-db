@@ -10,6 +10,9 @@ export interface PaginatedReports {
   totalPages: number;
 }
 
+/** Flow reports only. `$ne` also matches rows saved before `kind` existed. */
+const NOT_GCR = { kind: { $ne: "GCR" } };
+
 export class ReportRepository {
   private bucket: mongoose.mongo.GridFSBucket | null = null;
 
@@ -37,11 +40,21 @@ export class ReportRepository {
 
   /** Find report by test_id */
   async findByTestId(test_id: string) {
-    return Report.findOne({ test_id });
+    return Report.findOne({ test_id, ...NOT_GCR });
+  }
+
+  /** Find a GCR report by its reportId */
+  async findGcrByReportId(reportId: string) {
+    return Report.findOne({ reportId, kind: "GCR" });
+  }
+
+  /** Check if a GCR report exists */
+  async existsGcrByReportId(reportId: string): Promise<boolean> {
+    return !!(await Report.exists({ reportId }));
   }
 async findByUserId(userId: string) {
   return await Report.find(
-    { user_id: userId },
+    { user_id: userId, ...NOT_GCR },
     {
       _id: 0,
       test_id: 1,
@@ -56,12 +69,12 @@ async findByUserId(userId: string) {
   /** Check if report exists */
   async existsByTestId(testId: string): Promise<boolean> {
     if (!testId) return false;
-    return !!(await Report.exists({ test_id: testId }));
+    return !!(await Report.exists({ test_id: testId, ...NOT_GCR }));
   }
 
   /** Get all reports */
   async findAll() {
-    return Report.find();
+    return Report.find(NOT_GCR);
   }
 
   /**
@@ -75,7 +88,7 @@ async findByUserId(userId: string) {
     const skip = (parsed.page - 1) * parsed.limit;
 
     const [result] = await Report.aggregate([
-      { $match: parsed.match },
+      { $match: { ...parsed.match, ...NOT_GCR } },
       {
         // test_id is "PW_<sessionId>"; strip the prefix to get the join key.
         $addFields: {

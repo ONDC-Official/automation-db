@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import { ReportService } from "../services/ReportService";
 import { ReportRepository } from "../repositories/ReportRepository";
+import { IReport } from "../entity/Reports";
 import path from "path";
 import fsPromise from "fs/promises";
 import generator from "mochawesome-report-generator";
@@ -159,5 +160,84 @@ export const getReportsByUserId = async (
   } catch (error) {
     logger.error("Error fetching reports by userId", error);
     res.status(500).json({ error: "Failed to fetch reports" });
+  }
+};
+
+/** What the GCR endpoints return about a report; the HTML is added on fetch. */
+const gcrReportBody = (report: IReport) => ({
+  reportId: report.reportId,
+  sessionId: report.sessionId,
+  kind: report.kind,
+  summary: report.summary ?? null,
+  createdAt: report.createdAt,
+});
+
+/**
+ * Store a GCR compliance report. Unlike flow reports these are immutable:
+ * a reportId is written once and a session may have many.
+ * POST /report/gcr
+ * Body: { reportId, sessionId, html, summary? }
+ */
+export const createGcrReport = async (
+  req: Request,
+  res: Response
+): Promise<void> => {
+  const { reportId, sessionId, html, summary } = req.body;
+  if (
+    typeof reportId !== "string" || !reportId ||
+    typeof sessionId !== "string" || !sessionId ||
+    typeof html !== "string" || !html
+  ) {
+    res.status(400).json({ error: "reportId, sessionId and html are required" });
+    return;
+  }
+  if (
+    summary !== undefined &&
+    (summary === null || typeof summary !== "object" || Array.isArray(summary))
+  ) {
+    res.status(400).json({ error: "summary must be an object" });
+    return;
+  }
+
+  try {
+    if (await reportService.hasGcrReport(reportId)) {
+      res.status(409).json({ error: "Report already exists" });
+      return;
+    }
+
+    const report = await reportService.createGcrReport({
+      reportId,
+      sessionId,
+      html,
+      summary,
+    });
+
+    res.status(201).json(gcrReportBody(report));
+  } catch (error: any) {
+    // Two creates of one reportId can both pass the check above; the unique
+    // index stops the second.
+    if (error?.code === 11000) {
+      res.status(409).json({ error: "Report already exists" });
+      return;
+    }
+    logger.error("Error creating GCR report", error);
+    res.status(500).json({ error: "Failed to create report" });
+  }
+};
+
+export const getGcrReport = async (req: Request, res: Response): Promise<void> => {
+  const { reportId } = req.params;
+
+  try {
+    const report = await reportService.getGcrReport(reportId);
+    if (!report) {
+      res.status(404).json({ error: "Report not found" });
+      return;
+    }
+
+    res.json({ ...gcrReportBody(report.meta), html: report.html });
+  } catch (error) {
+    logger.error("Error fetching GCR report", error);
+    res.status(500).json({ error: "Failed to fetch report" });
   }
 };
