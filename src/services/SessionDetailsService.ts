@@ -18,6 +18,7 @@ import { flowSummary, toFlowRunSteps } from "../utils/flowSummary";
 import { ProtocolService } from "./ProtocolService";
 import { ISettingsChange, SessionDetails } from "../entity/SessionDetails";
 import { Payload } from "../entity/Payload";
+import { SessionType } from "../entity/ActionEnums";
 import { PayloadDetailsDTO } from "../entity/PayloadDetailsDTO";
 import logger from "@ondc/automation-logger";
 
@@ -376,6 +377,8 @@ export class SessionDetailsService {
       usecaseId?: string;
       flowMap?:string;
       settings?: Record<string, boolean>;
+      sessionType?: SessionType;
+      compliance?: Record<string, unknown>;
     }
   ) {
     try {
