@@ -13,13 +13,24 @@ export interface FlowSummary {
   [key: string]: FlowCategorySummary | undefined;
 }
 
+export type ReportKind = "FLOW" | "GCR";
+
 export interface IReport extends Document {
+  // Flow reports: "PW_" + sessionId. GCR reports: the reportId.
   test_id: string;
   user_id?: string;
   file_id: Types.ObjectId;
   total_tests?: number;
   passed_tests?: number;
   flow_summary?: FlowSummary;
+  // Rows saved before GCR reports have no kind; they are flow reports.
+  kind?: ReportKind;
+  // GCR reports only.
+  reportId?: string;
+  sessionId?: string;
+  summary?: Record<string, unknown> | null;
+  createdAt?: Date;
+  updatedAt?: Date;
 }
 
 const FlowCategorySummarySchema = new Schema<FlowCategorySummary>(
@@ -57,6 +68,30 @@ const ReportSchema = new Schema<IReport>(
     flow_summary: {
       type: Map,
       of: FlowCategorySummarySchema,
+      required: false,
+    },
+
+    kind: {
+      type: String,
+      enum: ["FLOW", "GCR"],
+      default: "FLOW",
+    },
+
+    // Sparse, so the many rows without a reportId do not collide.
+    reportId: {
+      type: String,
+      required: false,
+      unique: true,
+      sparse: true,
+    },
+
+    sessionId: {
+      type: String,
+      required: false,
+    },
+
+    summary: {
+      type: Schema.Types.Mixed,
       required: false,
     },
   },
