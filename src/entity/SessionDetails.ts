@@ -62,6 +62,8 @@ export interface ISessionDetails extends Document {
   settings?: Record<string, boolean> | null;
   // Newest first, last 10.
   settingsHistory?: ISettingsChange[];
+  // GCR compliance summary; free-form, replaced whole by upsert.
+  compliance?: Record<string, unknown> | null;
   createdAt?: Date;
   updatedAt?: Date;
 }
@@ -121,6 +123,7 @@ const SessionDetailsSchema = new Schema<ISessionDetails>(
     flowRuns: [FlowRunSchema],
     settings: { type: Schema.Types.Mixed },
     settingsHistory: [SettingsChangeSchema],
+    compliance: { type: Schema.Types.Mixed },
   },
   { timestamps: true }
 );
