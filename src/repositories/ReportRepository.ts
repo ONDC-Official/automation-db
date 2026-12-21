@@ -209,6 +209,11 @@ async findByUserId(userId: string) {
     });
   }
 
+  /** Delete a file from GridFS */
+  async deleteFromGridFS(fileId: mongoose.Types.ObjectId): Promise<void> {
+    await this.getBucket().delete(fileId);
+  }
+
   /** Fetch report data from GridFS as a `data:text/html;base64,...` URI */
   async fetchFromGridFS(fileId: mongoose.Types.ObjectId): Promise<string> {
     const bucket = this.getBucket();

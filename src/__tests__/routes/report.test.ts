@@ -1,8 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { useApi } from "../helpers/api";
 import { Report } from "../../entity/Reports";
 import { Types } from "mongoose";
 import { htmlDataUri, seedReport, seedSession } from "../factories";
+import { ReportRepository } from "../../repositories/ReportRepository";
 
 /**
  * CHARACTERIZATION TESTS — /report/*
@@ -356,6 +357,24 @@ describe("POST /report/gcr", () => {
         expect(
             await Report.db.collection("reports.files").countDocuments(),
         ).toBe(1);
+    });
+
+    it("removes the HTML from GridFS when the report row cannot be created", async () => {
+        // e.g. two requests racing on one reportId: both pass the exists check
+        const create = vi
+            .spyOn(ReportRepository.prototype, "create")
+            .mockRejectedValueOnce(new Error("E11000 duplicate key error"));
+        try {
+            const res = await post("/report/gcr").send(body());
+
+            expect(res.status).toBeGreaterThanOrEqual(500);
+            expect(await Report.countDocuments()).toBe(0);
+            expect(
+                await Report.db.collection("reports.files").countDocuments(),
+            ).toBe(0);
+        } finally {
+            create.mockRestore();
+        }
     });
 
     it("keeps every GCR report of one session", async () => {

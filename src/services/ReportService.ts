@@ -125,8 +125,9 @@ export class ReportService {
   }) {
     logger.info(`Creating GCR report: ${reportData.reportId}`);
 
+    let file_id: mongoose.Types.ObjectId | undefined;
     try {
-      const file_id = await this.reportRepo.saveToGridFS(
+      file_id = await this.reportRepo.saveToGridFS(
         reportData.reportId,
         Buffer.from(reportData.html, "utf-8").toString("base64"),
       );
@@ -144,6 +145,13 @@ export class ReportService {
       });
     } catch (err) {
       logger.error("Error creating GCR report", err);
+      // The row was not created (e.g. two requests raced on one reportId): its HTML
+      // must not stay behind in GridFS.
+      if (file_id) {
+        await this.reportRepo
+          .deleteFromGridFS(file_id)
+          .catch((e) => logger.error("Could not delete the GCR report's orphaned HTML", e));
+      }
       throw err;
     }
   }
