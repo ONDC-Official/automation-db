@@ -39,15 +39,28 @@ jobs:
           SEMVER=$(node -p "require('./package.json').version")
           SHORT_SHA=$(git rev-parse --short=7 HEAD)
 
-          if [[ "${{ github.ref_name }}" == release-* ]]; then
-            ENV_PREFIX="staging"
-            echo "ENVIRONMENT=staging" >> $GITHUB_ENV
-            echo "TARGET_FILE=k8/aws/helm/service-layer/values-staging.yaml" >> $GITHUB_ENV
-          else
-            ENV_PREFIX="dev"
-            echo "ENVIRONMENT=dev" >> $GITHUB_ENV
-            echo "TARGET_FILE=k8/aws/helm/service-layer/values.yaml" >> $GITHUB_ENV
-          fi
+          # release-uat must come before release-*, which deploys to staging.
+          case "${{ github.ref_name }}" in
+            release-uat)
+              ENV_PREFIX="uat"
+              echo "ENVIRONMENT=uat" >> $GITHUB_ENV
+              echo "TARGET_FILE=k8/aws/helm/service-layer/values-uat.yaml" >> $GITHUB_ENV
+              ;;
+            release-*)
+              ENV_PREFIX="staging"
+              echo "ENVIRONMENT=staging" >> $GITHUB_ENV
+              echo "TARGET_FILE=k8/aws/helm/service-layer/values-staging.yaml" >> $GITHUB_ENV
+              ;;
+            main|draft-*)
+              ENV_PREFIX="dev"
+              echo "ENVIRONMENT=dev" >> $GITHUB_ENV
+              echo "TARGET_FILE=k8/aws/helm/service-layer/values.yaml" >> $GITHUB_ENV
+              ;;
+            *)
+              echo "::error::Branch '${{ github.ref_name }}' is not mapped to an environment"
+              exit 1
+              ;;
+          esac
 
           IMAGE_TAG="${ENV_PREFIX}-${SEMVER}-${SHORT_SHA}"
 
@@ -58,7 +71,7 @@ jobs:
             echo 'IMAGE_TAGS<<EOF'
             echo "ghcr.io/${REPO_LOWER}:${IMAGE_TAG}"
 
-            if [[ "${{ github.ref_name }}" == release-* ]]; then
+            if [[ "$ENV_PREFIX" == staging ]]; then
               echo "ghcr.io/${REPO_LOWER}:latest"
             fi
 
@@ -146,5 +159,16 @@ jobs:
             echo "Image tag already up to date in ${{ env.TARGET_FILE }}, skipping commit."
           else
             git commit -m "ci: update automation-db image tag to ${{ env.IMAGE_TAG }} (${{ env.ENVIRONMENT }})"
-            git push
+            pushed=false
+            for i in 1 2 3; do
+              if git pull --rebase origin main && git push; then
+                pushed=true
+                break
+              fi
+              sleep $((i * 5))
+            done
+            if [ "$pushed" != true ]; then
+              echo "::error::Could not push the image tag update to automation-iac"
+              exit 1
+            fi
           fi
