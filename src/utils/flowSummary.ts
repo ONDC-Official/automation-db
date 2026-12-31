@@ -23,10 +23,14 @@ const isForm = (api: string): boolean =>
 
 /**
  * A technical cancellation tests an `on_confirm` that arrives too late, so its NACK
- * is the flow working. No flow config marks this, so it is decided by name here.
+ * is the flow working. The same goes for retail's Order_Not_Confirmed_Seller_Side_Flow:
+ * its confirm has a TTL of 2 seconds, and the seller's late `on_confirm` and both
+ * retries are refused before it cancels the order. No flow config marks this, so it
+ * is decided by name here.
  */
 export const nackIsExpected = (flowId: string, api: string): boolean =>
-    api === "on_confirm" && /technical.?cancellation/i.test(flowId);
+    api === "on_confirm" &&
+    /technical.?cancellation|order.?not.?confirmed.?seller.?side/i.test(flowId);
 
 const text = (value: unknown): string =>
     typeof value === "string" ? value.trim() : "";
