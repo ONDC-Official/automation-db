@@ -1,7 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { useApi } from "../helpers/api";
 import { Report } from "../../entity/Reports";
-import { htmlDataUri, seedReport } from "../factories";
+import { Types } from "mongoose";
+import { htmlDataUri, seedReport, seedSession } from "../factories";
+import { ReportRepository } from "../../repositories/ReportRepository";
 
 /**
  * CHARACTERIZATION TESTS — /report/*
@@ -292,5 +294,223 @@ describe("GET /report/user/:userId", () => {
 
         expect(res.status).toBe(404);
         expect(res.body).toEqual({ error: "No reports found for user" });
+    });
+});
+
+describe("POST /report/gcr", () => {
+    const body = (overrides: Record<string, unknown> = {}) => ({
+        reportId: "GCR-RET10-20261209-a1b2c3",
+        sessionId: "s-gcr",
+        html: "<html><body>compliance</body></html>",
+        summary: { passed: 21, total: 21 },
+        ...overrides,
+    });
+
+    it("creates a GCR report and returns 201 without the HTML", async () => {
+        const res = await post("/report/gcr").send(body());
+
+        expect(res.status).toBe(201);
+        expect(res.body).toEqual({
+            reportId: "GCR-RET10-20261209-a1b2c3",
+            sessionId: "s-gcr",
+            kind: "GCR",
+            summary: { passed: 21, total: 21 },
+            createdAt: expect.any(String),
+        });
+    });
+
+    it("400s with a JSON error when reportId, sessionId or html is absent", async () => {
+        for (const missing of ["reportId", "sessionId", "html"]) {
+            const res = await post("/report/gcr").send(
+                body({ [missing]: undefined }),
+            );
+
+            expect(res.status).toBe(400);
+            expect(res.body).toEqual({
+                error: "reportId, sessionId and html are required",
+            });
+        }
+        expect(await Report.countDocuments()).toBe(0);
+    });
+
+    it("400s when summary is not an object", async () => {
+        const res = await post("/report/gcr").send(body({ summary: "all good" }));
+
+        expect(res.status).toBe(400);
+        expect(res.body).toEqual({ error: "summary must be an object" });
+    });
+
+    it("409s on a reportId that exists, leaving the stored report as it was", async () => {
+        await post("/report/gcr").send(body());
+
+        const res = await post("/report/gcr").send(
+            body({ html: "<p>v2</p>", summary: { passed: 0, total: 21 } }),
+        );
+        const stored = await get("/report/gcr/GCR-RET10-20261209-a1b2c3");
+
+        expect(res.status).toBe(409);
+        expect(res.body).toEqual({ error: "Report already exists" });
+        expect(await Report.countDocuments()).toBe(1);
+        expect(stored.body.html).toBe("<html><body>compliance</body></html>");
+        expect(stored.body.summary).toEqual({ passed: 21, total: 21 });
+        // The refused HTML never reaches GridFS.
+        expect(
+            await Report.db.collection("reports.files").countDocuments(),
+        ).toBe(1);
+    });
+
+    it("removes the HTML from GridFS when the report row cannot be created", async () => {
+        // e.g. two requests racing on one reportId: both pass the exists check
+        const create = vi
+            .spyOn(ReportRepository.prototype, "create")
+            .mockRejectedValueOnce(new Error("E11000 duplicate key error"));
+        try {
+            const res = await post("/report/gcr").send(body());
+
+            expect(res.status).toBeGreaterThanOrEqual(500);
+            expect(await Report.countDocuments()).toBe(0);
+            expect(
+                await Report.db.collection("reports.files").countDocuments(),
+            ).toBe(0);
+        } finally {
+            create.mockRestore();
+        }
+    });
+
+    it("keeps every GCR report of one session", async () => {
+        await post("/report/gcr").send(body({ reportId: "GCR-1" }));
+        await post("/report/gcr").send(body({ reportId: "GCR-2" }));
+
+        expect(await Report.countDocuments({ sessionId: "s-gcr" })).toBe(2);
+    });
+});
+
+describe("GET /report/gcr/:reportId", () => {
+    it("404s with a JSON error when the report does not exist", async () => {
+        const res = await get("/report/gcr/GCR-nope");
+
+        expect(res.status).toBe(404);
+        expect(res.body).toEqual({ error: "Report not found" });
+    });
+
+    it("returns the report with its HTML as sent", async () => {
+        const html = "<html><body>✓ 21/21 — a+b/c==</body></html>";
+        await post("/report/gcr").send({
+            reportId: "GCR-fetch",
+            sessionId: "s-gcr",
+            html,
+            summary: { passed: 21 },
+        });
+
+        const res = await get("/report/gcr/GCR-fetch");
+
+        expect(res.status).toBe(200);
+        expect(res.body).toEqual({
+            reportId: "GCR-fetch",
+            sessionId: "s-gcr",
+            kind: "GCR",
+            summary: { passed: 21 },
+            createdAt: expect.any(String),
+            html,
+        });
+    });
+
+    it("does not serve a flow report", async () => {
+        await post("/report/PW_s1").send({ data: htmlDataUri() });
+
+        const res = await get("/report/gcr/PW_s1");
+
+        expect(res.status).toBe(404);
+    });
+});
+
+describe("flow reports alongside GCR reports", () => {
+    const gcr = (reportId: string, sessionId = "s1") =>
+        post("/report/gcr").send({
+            reportId,
+            sessionId,
+            html: "<p>gcr</p>",
+            summary: {},
+        });
+
+    it("keeps a session's flow report separate from its GCR reports", async () => {
+        await post("/report/PW_s1").send({ data: htmlDataUri("<p>flow</p>") });
+        await gcr("GCR-a");
+        await gcr("GCR-b");
+
+        const res = await get("/report/PW_s1");
+
+        expect(res.status).toBe(200);
+        expect(res.body.data).toBe(htmlDataUri("<p>flow</p>"));
+        expect(await Report.countDocuments()).toBe(3);
+    });
+
+    it("still overwrites the flow report in place, leaving GCR rows alone", async () => {
+        await gcr("GCR-a");
+        await post("/report/PW_s1").send({ data: htmlDataUri("<p>v1</p>") });
+
+        const res = await post("/report/PW_s1").send({
+            data: htmlDataUri("<p>v2</p>"),
+        });
+        const stored = await get("/report/gcr/GCR-a");
+
+        expect(res.status).toBe(200);
+        expect(await Report.countDocuments({ kind: "GCR" })).toBe(1);
+        expect(stored.body.html).toBe("<p>gcr</p>");
+    });
+
+    it("does not serve a GCR report by test ID", async () => {
+        await gcr("GCR-a");
+
+        const res = await get("/report/GCR-a");
+
+        expect(res.status).toBe(404);
+    });
+
+    it("leaves GCR reports out of the report lists", async () => {
+        await seedReport({ test_id: "PW_s1" });
+        await gcr("GCR-a");
+
+        const bare = await get("/report/");
+        const paged = await get("/report/?page=1");
+
+        expect(bare.body.map((r: any) => r.test_id)).toEqual(["PW_s1"]);
+        expect(paged.body.total).toBe(1);
+    });
+
+    it("does not count a GCR report as the session's flow report", async () => {
+        await seedSession({
+            sessionId: "s1",
+            npType: "BAP",
+            npId: "np-1",
+            domain: "ONDC:RET10",
+            version: "1.2.5",
+        });
+        await gcr("GCR-a");
+
+        const res = await get(
+            "/api/sessions/filter?np_type=BAP&np_id=np-1&domain=ONDC:RET10&version=1.2.5",
+        );
+
+        expect(res.body.sessions[0].reportExists).toBe(false);
+    });
+
+    // Rows saved before `kind` existed have none; they are flow reports.
+    it("treats a row with no kind as a flow report", async () => {
+        const file_id = (
+            await post("/report/PW_seed").send({ data: htmlDataUri("<p>old</p>") })
+        ).body.file_id;
+        await Report.collection.insertOne({
+            test_id: "PW_old",
+            file_id: new Types.ObjectId(file_id),
+        });
+
+        const res = await get("/report/PW_old");
+        const again = await post("/report/PW_old").send({ data: htmlDataUri() });
+
+        expect(res.status).toBe(200);
+        expect(res.body.data).toBe(htmlDataUri("<p>old</p>"));
+        // 200, not 201: found and overwritten rather than duplicated.
+        expect(again.status).toBe(200);
     });
 });

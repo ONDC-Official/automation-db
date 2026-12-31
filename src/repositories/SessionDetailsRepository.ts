@@ -6,6 +6,7 @@ import {
   ISettingsChange,
 } from "../entity/SessionDetails";
 import { UserModel } from "../entity/User";
+import { SessionType } from "../entity/ActionEnums";
 import {
   PORTAL_SESSION_LIMIT,
   PortalSessionDetailRow,
@@ -1190,8 +1191,12 @@ export class SessionDetailsRepository {
       usecaseId?: string;
       flowMap?: any;
       settings?: Record<string, boolean>;
+      sessionType?: SessionType;
+      compliance?: Record<string, unknown>;
     },
   ) {
+    // sessionType is fixed when the session is made; a later upsert never changes it.
+    const { sessionType, ...fields } = data;
     const sessionDetail: any = await SessionDetails.findOne({
       sessionId: sessionId,
     }).exec();
@@ -1205,12 +1210,12 @@ export class SessionDetailsRepository {
       ...onlyVerdicts(data.flowMap), // new keys
       ...onlyVerdicts(sessionDetail?.flowMap), // existing keys override
     };
-    data.flowMap = updatedFlowMap;
+    fields.flowMap = updatedFlowMap;
     return SessionDetails.findOneAndUpdate(
       { sessionId },
       {
-        $setOnInsert: { sessionId, sessionType: "AUTOMATION" },
-        $set: { ...data, lastActivityAt: new Date() },
+        $setOnInsert: { sessionId, sessionType: sessionType ?? SessionType.AUTOMATION },
+        $set: { ...fields, lastActivityAt: new Date() },
       },
       { upsert: true, new: true },
     ).exec();

@@ -25,4 +25,5 @@ export enum Action {
   export enum SessionType {
     AUTOMATION = "AUTOMATION",
     MANUAL = "MANUAL",
+    GCR_COMPLIANCE = "GCR_COMPLIANCE",
   }

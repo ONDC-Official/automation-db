@@ -571,6 +571,127 @@ describe("POST /api/sessions/upsert", () => {
         expect(res.body.sessionType).toBe("AUTOMATION");
     });
 
+    it("stores the sessionType a session is created with", async () => {
+        const res = await post("/api/sessions/upsert").send({
+            sessionId: "s-gcr",
+            npType: "BPP",
+            sessionType: "GCR_COMPLIANCE",
+        });
+
+        expect(res.status).toBe(200);
+        expect(res.body.sessionType).toBe("GCR_COMPLIANCE");
+    });
+
+    it("400s when sessionType is not a known type", async () => {
+        const res = await post("/api/sessions/upsert").send({
+            sessionId: "s-bad-type",
+            npType: "BPP",
+            sessionType: "GCR",
+        });
+
+        expect(res.status).toBe(400);
+        expect(res.body).toEqual({
+            error: true,
+            message:
+                "sessionType must be one of AUTOMATION, MANUAL, GCR_COMPLIANCE",
+        });
+        expect(await SessionDetails.countDocuments()).toBe(0);
+    });
+
+    // sessionType is $setOnInsert only, so a later upsert cannot change it —
+    // with or without a sessionType of its own.
+    it("keeps the sessionType a session was created with on later upserts", async () => {
+        await post("/api/sessions/upsert").send({
+            sessionId: "s-gcr-keep",
+            npType: "BPP",
+            sessionType: "GCR_COMPLIANCE",
+        });
+
+        const plain = await post("/api/sessions/upsert").send({
+            sessionId: "s-gcr-keep",
+            npType: "BPP",
+            domain: "ONDC:RET10",
+        });
+        const retyped = await post("/api/sessions/upsert").send({
+            sessionId: "s-gcr-keep",
+            npType: "BPP",
+            sessionType: "MANUAL",
+        });
+
+        expect(plain.body.sessionType).toBe("GCR_COMPLIANCE");
+        expect(plain.body.domain).toBe("ONDC:RET10");
+        expect(retyped.status).toBe(200);
+        expect(retyped.body.sessionType).toBe("GCR_COMPLIANCE");
+    });
+
+    it("lists a GCR session alongside the others and filters on its type", async () => {
+        await seedSession({ sessionId: "s-auto" });
+        await post("/api/sessions/upsert").send({
+            sessionId: "s-gcr-list",
+            npType: "BPP",
+            sessionType: "GCR_COMPLIANCE",
+        });
+
+        const all = await get("/api/sessions/?page=1");
+        const gcr = await get("/api/sessions/?sessionType=GCR_COMPLIANCE");
+
+        expect(all.body.total).toBe(2);
+        expect(gcr.body.data.map((s: any) => s.sessionId)).toEqual([
+            "s-gcr-list",
+        ]);
+    });
+
+    it("stores compliance and returns it with the session", async () => {
+        const compliance = { status: "IN_PROGRESS", passed: 3, total: 21 };
+
+        const res = await post("/api/sessions/upsert").send({
+            sessionId: "s-comp",
+            npType: "BPP",
+            sessionType: "GCR_COMPLIANCE",
+            compliance,
+        });
+        const fetched = await get("/api/sessions/s-comp");
+
+        expect(res.body.compliance).toEqual(compliance);
+        expect(fetched.body.compliance).toEqual(compliance);
+    });
+
+    it("replaces compliance wholesale, and leaves it alone when absent", async () => {
+        await post("/api/sessions/upsert").send({
+            sessionId: "s-comp2",
+            npType: "BPP",
+            compliance: { status: "IN_PROGRESS", cases: { c1: "PASS" } },
+        });
+
+        const replaced = await post("/api/sessions/upsert").send({
+            sessionId: "s-comp2",
+            npType: "BPP",
+            compliance: { status: "PASSED" },
+        });
+        const untouched = await post("/api/sessions/upsert").send({
+            sessionId: "s-comp2",
+            npType: "BPP",
+            domain: "ONDC:RET10",
+        });
+
+        expect(replaced.body.compliance).toEqual({ status: "PASSED" });
+        expect(untouched.body.compliance).toEqual({ status: "PASSED" });
+    });
+
+    it("400s when compliance is not an object", async () => {
+        const res = await post("/api/sessions/upsert").send({
+            sessionId: "s-comp-bad",
+            npType: "BPP",
+            compliance: "PASSED",
+        });
+
+        expect(res.status).toBe(400);
+        expect(res.body).toEqual({
+            error: true,
+            message: "compliance must be an object",
+        });
+    });
+
     it("updates scalar fields on a subsequent call", async () => {
         await post("/api/sessions/upsert").send({
             sessionId: "s-up2",

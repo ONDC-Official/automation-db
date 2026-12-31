@@ -106,6 +106,77 @@ export class ReportService {
     }
   }
 
+  /** Check if a GCR reportId is already taken */
+  async hasGcrReport(reportId: string): Promise<boolean> {
+    try {
+      return await this.reportRepo.existsGcrByReportId(reportId);
+    } catch (err) {
+      logger.error("Error checking GCR report existence", err);
+      throw err;
+    }
+  }
+
+  /** Create a GCR report → save HTML to GridFS first. Never overwrites. */
+  async createGcrReport(reportData: {
+    reportId: string;
+    sessionId: string;
+    html: string;
+    summary?: Record<string, unknown>;
+  }) {
+    logger.info(`Creating GCR report: ${reportData.reportId}`);
+
+    let file_id: mongoose.Types.ObjectId | undefined;
+    try {
+      file_id = await this.reportRepo.saveToGridFS(
+        reportData.reportId,
+        Buffer.from(reportData.html, "utf-8").toString("base64"),
+      );
+
+      // test_id is required and unique, so a GCR row carries its reportId there.
+      return await this.reportRepo.create({
+        test_id: reportData.reportId,
+        file_id,
+        kind: "GCR",
+        reportId: reportData.reportId,
+        sessionId: reportData.sessionId,
+        ...(reportData.summary !== undefined && {
+          summary: reportData.summary,
+        }),
+      });
+    } catch (err) {
+      logger.error("Error creating GCR report", err);
+      // The row was not created (e.g. two requests raced on one reportId): its HTML
+      // must not stay behind in GridFS.
+      if (file_id) {
+        await this.reportRepo
+          .deleteFromGridFS(file_id)
+          .catch((e) => logger.error("Could not delete the GCR report's orphaned HTML", e));
+      }
+      throw err;
+    }
+  }
+
+  /** Get a GCR report's metadata + HTML from GridFS */
+  async getGcrReport(reportId: string) {
+    logger.info(`Fetching GCR report: ${reportId}`);
+
+    try {
+      const meta = await this.reportRepo.findGcrByReportId(reportId);
+      if (!meta || !meta.file_id) return null;
+
+      const fileId = new mongoose.Types.ObjectId(meta.file_id.toString());
+      const dataUri = await this.reportRepo.fetchFromGridFS(fileId);
+      const html = Buffer.from(
+        dataUri.replace(/^data:[^;,]*;base64,/, ""),
+        "base64",
+      ).toString("utf-8");
+      return { meta, html };
+    } catch (err) {
+      logger.error("Error fetching GCR report", err);
+      throw err;
+    }
+  }
+
   /** Update an existing report by metadata _id (not test_id) */
   async updateReport(id: string, updatedData: { data: string; flow_summary?: Record<string, { total: number; completed: number }> }) {
     logger.info(`Updating report id: ${id}`);
